@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -75,43 +76,93 @@ internal static class ScanCollector
 {
     private const string FileEntity = "file";
     private static readonly string[] SentinelRules = ["CA1849", "CA2022", "RS0030", "S134", "IDE0051", "CS8602"];
+    private static readonly HashSet<string> TestHostPackages = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Microsoft.NET.Test.Sdk",
+        "xunit.v3",
+        "xunit.v3.core",
+        "MSTest.TestAdapter",
+        "NUnit3TestAdapter",
+    };
     private const int MinimumSdkMajor = 9;
 
     public static async Task<CompleteScan> CollectAsync(
         string solutionPath, string solutionDir, List<string> solutionProjects)
     {
         await RequireSupportedSdkAsync(solutionDir);
-        var (plans, consumerBeforeProps) = await EvaluateClosureAsync(solutionProjects, solutionDir);
-        if (!plans.Any(plan => plan.IsCSharp)) throw new ScanException("no C# compilations were declared");
+        var (levels, consumerBeforeProps) = await EvaluateClosureAsync(solutionProjects, solutionDir);
+        var allPlans = levels.SelectMany(level => level).SelectMany(group => group).ToList();
+        if (!allPlans.Any(plan => plan.IsCSharp)) throw new ScanException("no C# compilations were declared");
 
         var invocationDir = Path.Combine(Path.GetTempPath(), $"iimmpact-quality-{Guid.NewGuid():N}");
         Directory.CreateDirectory(invocationDir);
         var artifactNames = WriteArtifactNamesProps(invocationDir, solutionDir, consumerBeforeProps);
         try
         {
+            var planIndices = allPlans
+                .Select((plan, index) => (plan, index))
+                .ToDictionary(pair => pair.plan.Key, pair => pair.index);
+            var artifactsDir = Path.Combine(invocationDir, "artifacts");
+            // Restore the full selected project graph once into artifactsDir so parallel builds
+            // never race on shared transitive dependency project.assets.json files.
+            var restoreSlnx = WriteRestoreSolution(invocationDir, allPlans);
+            var (restoreExit, restoreOutput) = await RunProcessAsync("dotnet",
+            [
+                "restore", restoreSlnx, "--nologo", "-nodeReuse:false",
+                "--artifacts-path", artifactsDir,
+                $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
+            ], solutionDir);
+            Console.Write(restoreOutput);
+            if (restoreExit != 0) throw new ScanException($"dotnet restore failed with exit code {restoreExit}");
+
+            using var buildGate = new SemaphoreSlim(Math.Max(1, Math.Min(Environment.ProcessorCount, 4)));
             var compilations = new List<CompilationScan>();
-            for (var index = 0; index < plans.Count; index++)
+            foreach (var level in levels)
             {
-                var plan = plans[index];
-                var evidenceDir = Path.Combine(invocationDir, "evidence", index.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                var artifactsDir = Path.Combine(invocationDir, "artifacts");
-                Directory.CreateDirectory(evidenceDir);
-                var (exit, output) = await RunProcessAsync("dotnet",
-                [
-                    "build", plan.ProjectPath, "-f", plan.TargetFramework, "--no-dependencies",
-                    "--no-incremental", "--nologo", "--artifacts-path", artifactsDir,
-                    "-p:IimmpactQualitySarif=true", $"-p:IimmpactQualitySarifDir={evidenceDir}",
-                    $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
-                    "-p:PreferredUILang=en-US",
-                    // The gate decides failure from the SARIF log; promoting the injected
-                    // sentinel warnings to errors would only break the scan build.
-                    "-p:TreatWarningsAsErrors=false", "-p:WarningsAsErrors=", "-p:CodeAnalysisTreatWarningsAsErrors=false",
-                ], solutionDir);
-                Console.Write(output);
-                if (exit != 0) throw new ScanException($"dotnet build failed for {plan.Key.Project} ({plan.TargetFramework}) with exit code {exit}");
-                // Non-C# references (for example F#) are built so dependants can compile,
-                // but they carry no C# analysis.
-                if (plan.IsCSharp) compilations.Add(ReadCompilation(plan, evidenceDir, solutionDir));
+                // Projects within the same DAG level have all dependencies built and distinct
+                // artifact folders; TFMs of one project build sequentially inside its task.
+                var levelResults = await Task.WhenAll(level.Select(async projectPlans =>
+                {
+                    await buildGate.WaitAsync();
+                    try
+                    {
+                        var built = new List<(CompilationPlan Plan, string EvidenceDir, int Exit, string Output)>(projectPlans.Count);
+                        foreach (var plan in projectPlans)
+                        {
+                            var index = planIndices[plan.Key];
+                            var evidenceDir = Path.Combine(invocationDir, "evidence", index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                            Directory.CreateDirectory(evidenceDir);
+                            var (exit, output) = await RunProcessAsync("dotnet",
+                            [
+                                "build", plan.ProjectPath, "-f", plan.TargetFramework, "--no-restore",
+                                "--no-dependencies", "--no-incremental", "--nologo", "-nodeReuse:false",
+                                "--artifacts-path", artifactsDir,
+                                "-p:IimmpactQualitySarif=true", $"-p:IimmpactQualitySarifDir={evidenceDir}",
+                                $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
+                                "-p:PreferredUILang=en-US",
+                                // The gate decides failure from the SARIF log; promoting the injected
+                                // sentinel warnings to errors would only break the scan build.
+                                "-p:TreatWarningsAsErrors=false", "-p:WarningsAsErrors=", "-p:CodeAnalysisTreatWarningsAsErrors=false",
+                            ], solutionDir);
+                            built.Add((plan, evidenceDir, exit, output));
+                            if (exit != 0) break;
+                        }
+                        return built;
+                    }
+                    finally { buildGate.Release(); }
+                }));
+
+                foreach (var projectBuilt in levelResults)
+                {
+                    foreach (var (plan, evidenceDir, exit, output) in projectBuilt)
+                    {
+                        Console.Write(output);
+                        if (exit != 0) throw new ScanException($"dotnet build failed for {plan.Key.Project} ({plan.TargetFramework}) with exit code {exit}");
+                        // Non-C# references (for example F#) are built so dependants can compile,
+                        // but they carry no C# analysis.
+                        if (plan.IsCSharp) compilations.Add(ReadCompilation(plan, evidenceDir, solutionDir));
+                    }
+                }
             }
 
             var generated = ClassifyGeneratedSources(solutionDir, compilations);
@@ -146,6 +197,17 @@ internal static class ScanCollector
     // name before package props load. CustomBeforeDirectoryBuildProps is imported earlier, is not
     // used by the SDK (unlike CustomAfterDirectoryBuildProps), and as a global property it also
     // applies when referenced projects are evaluated. A consumer's own value is imported first.
+    private static string WriteRestoreSolution(string invocationDir, IReadOnlyList<CompilationPlan> plans)
+    {
+        var path = Path.Combine(invocationDir, "restore.slnx");
+        var root = new XElement("Solution",
+            plans.Select(plan => plan.ProjectPath)
+                .Distinct(StringComparer.Ordinal)
+                .Select(projectPath => new XElement("Project", new XAttribute("Path", projectPath))));
+        new XDocument(root).Save(path);
+        return path;
+    }
+
     private static string WriteArtifactNamesProps(string invocationDir, string solutionDir, string? consumerBeforeProps)
     {
         var path = Path.Combine(invocationDir, "artifact-names.props");
@@ -170,77 +232,209 @@ internal static class ScanCollector
         public bool IsCSharp => ProjectPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task<(List<CompilationPlan> Plans, string? ConsumerBeforeProps)> EvaluateClosureAsync(
+    private sealed record ProjectMetadata(
+        string ProjectPath,
+        List<string> Frameworks,
+        string? CustomBeforeDirectoryBuildProps,
+        bool IsStandaloneTestProject,
+        List<string>? SingleTfmReferences);
+
+    private static async Task<(List<List<List<CompilationPlan>>> Levels, string? ConsumerBeforeProps)> EvaluateClosureAsync(
         List<string> solutionProjects, string solutionDir)
     {
         var plans = new Dictionary<(string Path, string Tfm), CompilationPlan>();
         var consumerBeforeProps = new HashSet<string>(StringComparer.Ordinal);
         var dependencies = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-        var projects = new Queue<string>(solutionProjects.Select(Path.GetFullPath));
+        var isTestProject = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var normalizedRoots = solutionProjects.Select(p => QualityGate.RealPath(Path.GetFullPath(p))).ToList();
         var discovered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        while (projects.Count > 0)
+        var frontier = normalizedRoots.Where(discovered.Add).ToList();
+
+        while (frontier.Count > 0)
         {
-            var project = QualityGate.RealPath(projects.Dequeue());
-            if (!discovered.Add(project)) continue;
-            var (frameworks, beforeProps) = await DeclaredFrameworksAsync(project);
-            if (!string.IsNullOrWhiteSpace(beforeProps)) consumerBeforeProps.Add(beforeProps);
-            dependencies.TryAdd(project, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            if (frameworks.Count == 0) throw new ScanException($"project declares no target framework: {project}");
-            foreach (var tfm in frameworks)
+            var evaluated = await Task.WhenAll(frontier.Select(EvaluateProjectAsync));
+            var nextFrontier = new List<string>();
+            foreach (var info in evaluated)
             {
+                var project = info.ProjectPath;
+                if (!string.IsNullOrWhiteSpace(info.CustomBeforeDirectoryBuildProps))
+                    consumerBeforeProps.Add(info.CustomBeforeDirectoryBuildProps);
+                dependencies.TryAdd(project, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                isTestProject[project] = info.IsStandaloneTestProject;
+                if (info.Frameworks.Count == 0) throw new ScanException($"project declares no target framework: {project}");
+
                 var relative = QualityGate.RelativePath(solutionDir, project);
                 if (relative.StartsWith("../", StringComparison.Ordinal))
                     throw new ScanException($"project reference is outside the solution repository: {project}");
-                var plan = new CompilationPlan(project, tfm, new CompilationKey(relative, tfm));
-                plans[(project, tfm)] = plan;
-                foreach (var reference in await ProjectReferencesAsync(project, tfm))
+
+                foreach (var tfm in info.Frameworks)
+                    plans[(project, tfm)] = new CompilationPlan(project, tfm, new CompilationKey(relative, tfm));
+
+                // Skip expanding references of standalone test projects unless a non-test project
+                // later pulls them into the shipped closure (handled below).
+                if (info.IsStandaloneTestProject) continue;
+
+                var refs = info.SingleTfmReferences
+                    ?? (await Task.WhenAll(info.Frameworks.Select(tfm => ProjectReferencesAsync(project, tfm))))
+                        .SelectMany(list => list).ToList();
+                foreach (var reference in refs)
                 {
                     dependencies[project].Add(reference);
-                    projects.Enqueue(reference);
+                    if (discovered.Add(reference)) nextFrontier.Add(reference);
                 }
             }
+            frontier = nextFrontier;
         }
-        var projectOrder = new List<string>();
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void Visit(string project)
+
+        // Only shipped (non-test) solution roots and their transitive references are analyzed.
+        // A project marked as a test project that is referenced by a non-test project stays
+        // in the closure so test markers can never silence a shipped dependency.
+        var shippedProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var shippedRoots = normalizedRoots.Where(p => !isTestProject.GetValueOrDefault(p)).ToList();
+        void CollectShipped(string project)
         {
-            if (visited.Contains(project)) return;
-            if (!visiting.Add(project)) throw new ScanException($"cyclic project reference involving {project}");
-            if (dependencies.TryGetValue(project, out var references))
-                foreach (var reference in references.OrderBy(p => p, StringComparer.OrdinalIgnoreCase)) Visit(reference);
-            visiting.Remove(project);
-            visited.Add(project);
-            projectOrder.Add(project);
+            if (!shippedProjects.Add(project)) return;
+            if (dependencies.TryGetValue(project, out var refs))
+                foreach (var reference in refs) CollectShipped(reference);
         }
-        foreach (var project in solutionProjects.Select(Path.GetFullPath)) Visit(QualityGate.RealPath(project));
+        foreach (var root in shippedRoots) CollectShipped(root);
+
+        // If a shipped project referenced a test-marked project whose own references were skipped
+        // during the first pass, evaluate those transitive dependencies now.
+        var unexpanded = shippedProjects.Where(p => isTestProject.GetValueOrDefault(p)).ToList();
+        while (unexpanded.Count > 0)
+        {
+            var nextUnexpanded = new List<string>();
+            foreach (var project in unexpanded)
+            {
+                var tfms = plans.Values.Where(p => p.ProjectPath.Equals(project, StringComparison.OrdinalIgnoreCase))
+                    .Select(p => p.TargetFramework).ToList();
+                var refs = (await Task.WhenAll(tfms.Select(tfm => ProjectReferencesAsync(project, tfm))))
+                    .SelectMany(list => list).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                foreach (var reference in refs)
+                {
+                    dependencies[project].Add(reference);
+                    if (discovered.Add(reference))
+                    {
+                        var info = await EvaluateProjectAsync(reference);
+                        if (!string.IsNullOrWhiteSpace(info.CustomBeforeDirectoryBuildProps))
+                            consumerBeforeProps.Add(info.CustomBeforeDirectoryBuildProps);
+                        dependencies.TryAdd(reference, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                        isTestProject[reference] = info.IsStandaloneTestProject;
+                        if (info.Frameworks.Count == 0) throw new ScanException($"project declares no target framework: {reference}");
+                        var relative = QualityGate.RelativePath(solutionDir, reference);
+                        if (relative.StartsWith("../", StringComparison.Ordinal))
+                            throw new ScanException($"project reference is outside the solution repository: {reference}");
+                        foreach (var tfm in info.Frameworks)
+                            plans[(reference, tfm)] = new CompilationPlan(reference, tfm, new CompilationKey(relative, tfm));
+                    }
+                    if (shippedProjects.Add(reference)) nextUnexpanded.Add(reference);
+                }
+            }
+            unexpanded = nextUnexpanded;
+        }
+
+        // Validate acyclicity and compute topological depth per shipped project.
+        var depthByProject = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int Depth(string project)
+        {
+            if (depthByProject.TryGetValue(project, out var cached)) return cached;
+            if (!visiting.Add(project)) throw new ScanException($"cyclic project reference involving {project}");
+            var depth = 0;
+            if (dependencies.TryGetValue(project, out var references))
+                foreach (var reference in references.Where(shippedProjects.Contains).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                    depth = Math.Max(depth, Depth(reference) + 1);
+            visiting.Remove(project);
+            depthByProject[project] = depth;
+            return depth;
+        }
+        foreach (var project in shippedRoots) Depth(project);
+
         // CustomBeforeDirectoryBuildProps can only come from a global source (command line,
         // environment, Directory.Build.rsp), so every project sees the same value.
         if (consumerBeforeProps.Count > 1)
             throw new ScanException($"projects disagree on CustomBeforeDirectoryBuildProps: {string.Join(", ", consumerBeforeProps)}");
-        var ordered = projectOrder.SelectMany(project => plans.Values
-                .Where(plan => plan.ProjectPath.Equals(project, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(plan => plan.TargetFramework, StringComparer.Ordinal))
-            .ToList();
-        return (ordered, consumerBeforeProps.SingleOrDefault());
+
+        var maxDepth = depthByProject.Count == 0 ? -1 : depthByProject.Values.Max();
+        var levels = new List<List<List<CompilationPlan>>>();
+        for (var level = 0; level <= maxDepth; level++)
+        {
+            var levelGroups = depthByProject
+                .Where(kv => kv.Value == level)
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => plans.Values
+                    .Where(plan => plan.ProjectPath.Equals(kv.Key, StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(plan => plan.TargetFramework, StringComparer.Ordinal)
+                    .ToList())
+                .ToList();
+            levels.Add(levelGroups);
+        }
+        return (levels, consumerBeforeProps.SingleOrDefault());
     }
 
-    private static async Task<(List<string> Frameworks, string? CustomBeforeDirectoryBuildProps)> DeclaredFrameworksAsync(string project)
+    internal static bool IsStandaloneTestProject(
+        string? isTestProject,
+        string? isTestingPlatformApplication,
+        string? usingWebSdk,
+        IEnumerable<string> packageReferences)
+    {
+        if (string.Equals(usingWebSdk, "true", StringComparison.OrdinalIgnoreCase)) return false;
+        return string.Equals(isTestProject, "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(isTestingPlatformApplication, "true", StringComparison.OrdinalIgnoreCase)
+            || packageReferences.Any(TestHostPackages.Contains);
+    }
+
+    private static async Task<ProjectMetadata> EvaluateProjectAsync(string project)
     {
         using var root = await EvaluateAsync(project,
-            ["-getProperty:TargetFramework", "-getProperty:TargetFrameworks", "-getProperty:CustomBeforeDirectoryBuildProps"]);
+        [
+            "-getProperty:TargetFramework",
+            "-getProperty:TargetFrameworks",
+            "-getProperty:CustomBeforeDirectoryBuildProps",
+            "-getProperty:IsTestProject",
+            "-getProperty:IsTestingPlatformApplication",
+            "-getProperty:UsingMicrosoftNETSdkWeb",
+            "-getItem:PackageReference",
+            "-getItem:ProjectReference",
+        ]);
         var properties = root.RootElement.GetProperty("Properties");
         var multi = properties.GetProperty("TargetFrameworks").GetString();
         var single = properties.GetProperty("TargetFramework").GetString();
         var value = string.IsNullOrWhiteSpace(multi) ? single : multi;
-        var frameworks = value?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [];
-        return (frameworks, properties.GetProperty("CustomBeforeDirectoryBuildProps").GetString());
+        var frameworks = value?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [];
+        var packageRefs = ExtractItemIdentities(root.RootElement, "PackageReference");
+        var standaloneTest = IsStandaloneTestProject(
+            properties.GetProperty("IsTestProject").GetString(),
+            properties.GetProperty("IsTestingPlatformApplication").GetString(),
+            properties.GetProperty("UsingMicrosoftNETSdkWeb").GetString(),
+            packageRefs);
+        List<string>? singleTfmRefs = frameworks.Count == 1 && string.IsNullOrWhiteSpace(multi)
+            ? ExtractProjectReferences(root.RootElement)
+            : null;
+        return new ProjectMetadata(
+            project,
+            frameworks,
+            properties.GetProperty("CustomBeforeDirectoryBuildProps").GetString(),
+            standaloneTest,
+            singleTfmRefs);
     }
 
-    private static async Task<List<string>> ProjectReferencesAsync(string project, string tfm)
+    private static List<string> ExtractItemIdentities(JsonElement root, string itemName)
     {
-        using var root = await EvaluateAsync(project, [$"-p:TargetFramework={tfm}", "-getItem:ProjectReference"]);
-        if (!root.RootElement.TryGetProperty("Items", out var items)
+        if (!root.TryGetProperty("Items", out var items)
+            || !items.TryGetProperty(itemName, out var list)) return [];
+        return list.EnumerateArray()
+            .Select(item => item.TryGetProperty("Identity", out var id) ? id.GetString() : null)
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name!)
+            .ToList();
+    }
+
+    private static List<string> ExtractProjectReferences(JsonElement root)
+    {
+        if (!root.TryGetProperty("Items", out var items)
             || !items.TryGetProperty("ProjectReference", out var references)) return [];
         return references.EnumerateArray()
             .Select(item => item.GetProperty("FullPath").GetString())
@@ -248,13 +442,19 @@ internal static class ScanCollector
             .Select(path => QualityGate.RealPath(path!)).ToList();
     }
 
+    private static async Task<List<string>> ProjectReferencesAsync(string project, string tfm)
+    {
+        using var root = await EvaluateAsync(project, [$"-p:TargetFramework={tfm}", "-getItem:ProjectReference"]);
+        return ExtractProjectReferences(root.RootElement);
+    }
+
     private static async Task<JsonDocument> EvaluateAsync(string project, IReadOnlyList<string> arguments)
     {
-        var all = new List<string> { "msbuild", project, "--nologo" };
+        var all = new List<string> { "msbuild", project, "--nologo", "-nodeReuse:false", "-m:1" };
         all.AddRange(arguments);
-        var (exit, output) = await RunProcessAsync("dotnet", all, Path.GetDirectoryName(project)!);
-        if (exit != 0) throw new ScanException($"dotnet msbuild evaluation failed for {project}\n{output}");
-        try { return JsonDocument.Parse(output); }
+        var (exit, stdout, stderr) = await RunProcessSplitAsync("dotnet", all, Path.GetDirectoryName(project)!);
+        if (exit != 0) throw new ScanException($"dotnet msbuild evaluation failed for {project}\n{stdout}{stderr}");
+        try { return JsonDocument.Parse(stdout); }
         catch (JsonException exception) { throw new ScanException($"invalid MSBuild evaluation output for {project}: {exception.Message}"); }
     }
 
@@ -601,11 +801,18 @@ internal static class ScanCollector
     public static async Task<(int Exit, string Output)> RunProcessAsync(
         string fileName, IReadOnlyList<string> arguments, string workingDirectory)
     {
+        var (exit, stdout, stderr) = await RunProcessSplitAsync(fileName, arguments, workingDirectory);
+        return (exit, stdout + stderr);
+    }
+
+    public static async Task<(int Exit, string StdOut, string StdErr)> RunProcessSplitAsync(
+        string fileName, IReadOnlyList<string> arguments, string workingDirectory)
+    {
         var process = System.Diagnostics.Process.Start(StartInfo(fileName, arguments, workingDirectory))!;
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        return (process.ExitCode, await stdout + await stderr);
+        return (process.ExitCode, await stdout, await stderr);
     }
 
     private static System.Diagnostics.ProcessStartInfo StartInfo(
@@ -616,6 +823,13 @@ internal static class ScanCollector
             FileName = fileName, WorkingDirectory = workingDirectory,
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
         };
+        if (string.Equals(fileName, "dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            info.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            info.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
+            info.Environment["DOTNET_NOLOGO"] = "1";
+            info.Environment["MSBUILDTERMINALLOGGER"] = "off";
+        }
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         return info;
     }
