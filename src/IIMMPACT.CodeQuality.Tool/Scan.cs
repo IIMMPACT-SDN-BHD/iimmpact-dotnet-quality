@@ -420,11 +420,11 @@ internal static class ScanCollector
 
     private static async Task<JsonDocument> EvaluateAsync(string project, IReadOnlyList<string> arguments)
     {
-        var all = new List<string> { "msbuild", project, "--nologo" };
+        var all = new List<string> { "msbuild", project, "--nologo", "-nodeReuse:false", "-m:1" };
         all.AddRange(arguments);
-        var (exit, output) = await RunProcessAsync("dotnet", all, Path.GetDirectoryName(project)!);
-        if (exit != 0) throw new ScanException($"dotnet msbuild evaluation failed for {project}\n{output}");
-        try { return JsonDocument.Parse(output); }
+        var (exit, stdout, stderr) = await RunProcessSplitAsync("dotnet", all, Path.GetDirectoryName(project)!);
+        if (exit != 0) throw new ScanException($"dotnet msbuild evaluation failed for {project}\n{stdout}{stderr}");
+        try { return JsonDocument.Parse(stdout); }
         catch (JsonException exception) { throw new ScanException($"invalid MSBuild evaluation output for {project}: {exception.Message}"); }
     }
 
@@ -771,11 +771,18 @@ internal static class ScanCollector
     public static async Task<(int Exit, string Output)> RunProcessAsync(
         string fileName, IReadOnlyList<string> arguments, string workingDirectory)
     {
+        var (exit, stdout, stderr) = await RunProcessSplitAsync(fileName, arguments, workingDirectory);
+        return (exit, stdout + stderr);
+    }
+
+    public static async Task<(int Exit, string StdOut, string StdErr)> RunProcessSplitAsync(
+        string fileName, IReadOnlyList<string> arguments, string workingDirectory)
+    {
         var process = System.Diagnostics.Process.Start(StartInfo(fileName, arguments, workingDirectory))!;
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        return (process.ExitCode, await stdout + await stderr);
+        return (process.ExitCode, await stdout, await stderr);
     }
 
     private static System.Diagnostics.ProcessStartInfo StartInfo(
@@ -791,6 +798,7 @@ internal static class ScanCollector
             info.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
             info.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
             info.Environment["DOTNET_NOLOGO"] = "1";
+            info.Environment["MSBUILDTERMINALLOGGER"] = "off";
         }
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         return info;
