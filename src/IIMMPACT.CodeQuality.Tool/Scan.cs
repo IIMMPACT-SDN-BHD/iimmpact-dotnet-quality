@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -102,35 +103,53 @@ internal static class ScanCollector
                 .Select((plan, index) => (plan, index))
                 .ToDictionary(pair => pair.plan.Key, pair => pair.index);
             var artifactsDir = Path.Combine(invocationDir, "artifacts");
+            // Restore the full selected project graph once into artifactsDir so parallel builds
+            // never race on shared transitive dependency project.assets.json files.
+            var restoreSlnx = WriteRestoreSolution(invocationDir, allPlans);
+            var (restoreExit, restoreOutput) = await RunProcessAsync("dotnet",
+            [
+                "restore", restoreSlnx, "--nologo", "-nodeReuse:false",
+                "--artifacts-path", artifactsDir,
+                $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
+            ], solutionDir);
+            Console.Write(restoreOutput);
+            if (restoreExit != 0) throw new ScanException($"dotnet restore failed with exit code {restoreExit}");
+
+            using var buildGate = new SemaphoreSlim(Math.Max(1, Math.Min(Environment.ProcessorCount, 4)));
             var compilations = new List<CompilationScan>();
             foreach (var level in levels)
             {
-                // Projects within the same DAG level have all dependencies satisfied and distinct
-                // artifact folders; TFMs of one project still build sequentially so restore never
-                // races on that project's assets file.
+                // Projects within the same DAG level have all dependencies built and distinct
+                // artifact folders; TFMs of one project build sequentially inside its task.
                 var levelResults = await Task.WhenAll(level.Select(async projectPlans =>
                 {
-                    var built = new List<(CompilationPlan Plan, string EvidenceDir, int Exit, string Output)>(projectPlans.Count);
-                    foreach (var plan in projectPlans)
+                    await buildGate.WaitAsync();
+                    try
                     {
-                        var index = planIndices[plan.Key];
-                        var evidenceDir = Path.Combine(invocationDir, "evidence", index.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                        Directory.CreateDirectory(evidenceDir);
-                        var (exit, output) = await RunProcessAsync("dotnet",
-                        [
-                            "build", plan.ProjectPath, "-f", plan.TargetFramework, "--no-dependencies",
-                            "--no-incremental", "--nologo", "--artifacts-path", artifactsDir,
-                            "-p:IimmpactQualitySarif=true", $"-p:IimmpactQualitySarifDir={evidenceDir}",
-                            $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
-                            "-p:PreferredUILang=en-US",
-                            // The gate decides failure from the SARIF log; promoting the injected
-                            // sentinel warnings to errors would only break the scan build.
-                            "-p:TreatWarningsAsErrors=false", "-p:WarningsAsErrors=", "-p:CodeAnalysisTreatWarningsAsErrors=false",
-                        ], solutionDir);
-                        built.Add((plan, evidenceDir, exit, output));
-                        if (exit != 0) break;
+                        var built = new List<(CompilationPlan Plan, string EvidenceDir, int Exit, string Output)>(projectPlans.Count);
+                        foreach (var plan in projectPlans)
+                        {
+                            var index = planIndices[plan.Key];
+                            var evidenceDir = Path.Combine(invocationDir, "evidence", index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                            Directory.CreateDirectory(evidenceDir);
+                            var (exit, output) = await RunProcessAsync("dotnet",
+                            [
+                                "build", plan.ProjectPath, "-f", plan.TargetFramework, "--no-restore",
+                                "--no-dependencies", "--no-incremental", "--nologo", "-nodeReuse:false",
+                                "--artifacts-path", artifactsDir,
+                                "-p:IimmpactQualitySarif=true", $"-p:IimmpactQualitySarifDir={evidenceDir}",
+                                $"-p:CustomBeforeDirectoryBuildProps={artifactNames}",
+                                "-p:PreferredUILang=en-US",
+                                // The gate decides failure from the SARIF log; promoting the injected
+                                // sentinel warnings to errors would only break the scan build.
+                                "-p:TreatWarningsAsErrors=false", "-p:WarningsAsErrors=", "-p:CodeAnalysisTreatWarningsAsErrors=false",
+                            ], solutionDir);
+                            built.Add((plan, evidenceDir, exit, output));
+                            if (exit != 0) break;
+                        }
+                        return built;
                     }
-                    return built;
+                    finally { buildGate.Release(); }
                 }));
 
                 foreach (var projectBuilt in levelResults)
@@ -178,6 +197,17 @@ internal static class ScanCollector
     // name before package props load. CustomBeforeDirectoryBuildProps is imported earlier, is not
     // used by the SDK (unlike CustomAfterDirectoryBuildProps), and as a global property it also
     // applies when referenced projects are evaluated. A consumer's own value is imported first.
+    private static string WriteRestoreSolution(string invocationDir, IReadOnlyList<CompilationPlan> plans)
+    {
+        var path = Path.Combine(invocationDir, "restore.slnx");
+        var root = new XElement("Solution",
+            plans.Select(plan => plan.ProjectPath)
+                .Distinct(StringComparer.Ordinal)
+                .Select(projectPath => new XElement("Project", new XAttribute("Path", projectPath))));
+        new XDocument(root).Save(path);
+        return path;
+    }
+
     private static string WriteArtifactNamesProps(string invocationDir, string solutionDir, string? consumerBeforeProps)
     {
         var path = Path.Combine(invocationDir, "artifact-names.props");
