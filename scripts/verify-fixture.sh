@@ -857,4 +857,42 @@ dotnet iimmpact-quality check "$SLN" --base "$CLEAN_BASE" > "$WORK/check-twae.lo
 assert_contains "$WORK/check-twae.log" "PASS" "warnings-as-errors consumer passes"
 git checkout -- Consumer/Consumer.csproj
 
+log "standalone test projects are skipped while test-marked shipped dependencies stay analyzed"
+mkdir -p ConsumerTests
+cat > ConsumerTests/ConsumerTests.csproj <<'EOF'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Consumer/Consumer.csproj" />
+  </ItemGroup>
+</Project>
+EOF
+printf 'public static class TestDebt { public static System.DateTime Now() => System.DateTime.Now; }\n' > ConsumerTests/TestDebt.cs
+dotnet sln "$SLN" add ConsumerTests/ConsumerTests.csproj >/dev/null
+dotnet iimmpact-quality check "$SLN" --base "$CLEAN_BASE" > "$WORK/check-skip-tests.log" 2>&1 \
+  || { echo "FAIL: standalone test project should be skipped" >&2; cat "$WORK/check-skip-tests.log" >&2; exit 1; }
+assert_contains "$WORK/check-skip-tests.log" "PASS" "standalone test project is skipped"
+dotnet sln "$SLN" remove ConsumerTests/ConsumerTests.csproj >/dev/null
+rm -rf ConsumerTests
+
+mkdir -p Consumer/FakeTestDep
+cat > Consumer/FakeTestDep/FakeTestDep.csproj <<'EOF'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+</Project>
+EOF
+printf 'public static class FakeTestDepDebt { public static System.DateTime Now() => System.DateTime.Now; }\n' > Consumer/FakeTestDep/FakeTestDepDebt.cs
+sed -i.bak 's|</Project>|  <ItemGroup><ProjectReference Include="FakeTestDep/FakeTestDep.csproj" /></ItemGroup>\n</Project>|' Consumer/Consumer.csproj && rm Consumer/Consumer.csproj.bak
+expect_fail 1 "test-marked dependency referenced by shipped code" dotnet iimmpact-quality check "$SLN" --base "$CLEAN_BASE"
+assert_contains "$LAST_LOG" "RS0030" "shipped dependency with IsTestProject=true is still analyzed"
+rm -rf Consumer/FakeTestDep
+git checkout -- Consumer/Consumer.csproj "$SLN"
+
 log "ALL CHECKS PASSED"
